@@ -1,0 +1,8 @@
+# Veri seti (büyük, GitHub a yüklenmez)
+data/
+# Üretilen çıktılar
+sonuclar/*.html
+sonuclar/*.png
+__pycache__/
+*.pyc
+.venv/
