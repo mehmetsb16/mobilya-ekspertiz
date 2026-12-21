@@ -42,7 +42,7 @@ def puanla(sonuc):
         puan -= taban + alan_katsayi * 100 * k.alan_orani
         if k.tur == "scratch":
             puan -= 50 * k.uzunluk / 512
-    puan = max(0.0, round(puan, 1))
+    puan = int(max(0.0, puan) + 0.5)
     for alt, harf, aciklama, renk in SINIFLAR:
         if puan >= alt:
             return puan, harf, aciklama, renk

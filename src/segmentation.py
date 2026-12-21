@@ -10,6 +10,7 @@ def mobilya_maskesi(img: np.ndarray, tekrar: int = 5) -> np.ndarray:
     arka, on = np.zeros((1, 65)), np.zeros((1, 65))
     dikdortgen = (int(w * KENAR_PAYI), int(h * KENAR_PAYI),
                   int(w * (1 - 2 * KENAR_PAYI)), int(h * (1 - 2 * KENAR_PAYI)))
+    cv2.setRNGSeed(0)
     cv2.grabCut(img, maske, dikdortgen, arka, on, tekrar, cv2.GC_INIT_WITH_RECT)
     on_plan = ((maske == cv2.GC_FGD) | (maske == cv2.GC_PR_FGD)).astype(np.uint8)
 
