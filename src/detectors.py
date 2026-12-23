@@ -22,6 +22,7 @@ CIZIK_MIN_ORAN = 8.0
 CIZIK_MIN_UZUNLUK = 40
 CIZIK_MAX_ALAN = 2000
 MIN_EKSEN_ACISI = 15.0
+CIZIK_MIN_INCELIK = 0.25
 
 GOCUK_Z_ESIGI = 8.0
 GOCUK_MAX_ORAN = 2.6
@@ -92,7 +93,7 @@ def _histerezis(z, esik, oran=0.5, min_cekirdek=5, min_alan=20):
 
 
 def kulp_maskesi(L, mobilya, ic):
-    koyu = ((L < np.median(L[mobilya]) - 30) & ic).astype(np.uint8)
+    koyu = ((np.abs(L - np.median(L[mobilya])) > 30) & ic).astype(np.uint8)
     n, etiket, istat, _ = cv2.connectedComponentsWithStats(koyu)
     toplam = koyu.size
     maske = np.zeros(koyu.shape, bool)
@@ -118,6 +119,31 @@ def _renk_farki(a, b, ref_a, ref_b):
     return np.sqrt((a - ref_a) ** 2 + (B_AGIRLIGI * (b - ref_b)) ** 2)
 
 
+def _arka_plan_sizintisi(bolge, kenar, halka, alt_sinir, a, b, ref_a, ref_b):
+    if not (cv2.dilate(bolge.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool) & kenar).any():
+        return False
+    if np.nonzero(bolge)[0].mean() >= alt_sinir:
+        return True
+    if halka.sum() == 0:
+        return False
+    ba, bb = a[bolge].mean(), b[bolge].mean()
+    arka = _renk_farki(a[halka], b[halka], ba, bb)
+    return np.percentile(arka, 5) < 0.5 * _renk_farki(ba, bb, ref_a, ref_b)
+
+
+def _keskin_sinir(bolge, a, b, normal, genislik=15):
+    b8 = bolge.astype(np.uint8)
+    cekirdek = np.ones((genislik, genislik), np.uint8)
+    dis = (cv2.dilate(b8, cekirdek) > 0) & ~bolge & normal
+    ic = bolge & ~(cv2.erode(b8, cekirdek) > 0) & (cv2.dilate(dis.astype(np.uint8), cekirdek) > 0)
+    if ic.sum() < 30 or dis.sum() < 30:
+        return False
+    sinir = np.hypot(a[ic].mean() - a[dis].mean(), b[ic].mean() - b[dis].mean())
+    toplam = np.hypot(a[bolge].mean() - a[normal].mean(), b[bolge].mean() - b[normal].mean())
+    duzgun = np.hypot(a[bolge].std(), b[bolge].std()) < 0.2 * toplam
+    return toplam > RENK_ESIGI and sinir > 0.6 * toplam and duzgun
+
+
 def parlaklik_cizikleri(img_bgr, mobilya, hassasiyet):
     buyuk = standartlastir(img_bgr, CIZIK_BOYUTU)
     yb, xb = buyuk.shape[:2]
@@ -127,6 +153,7 @@ def parlaklik_cizikleri(img_bgr, mobilya, hassasiyet):
     L = cv2.GaussianBlur(lab_kanallari(buyuk)[0], (0, 0), 1.2)
     cekirdek = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
     koyu = cv2.morphologyEx(L, cv2.MORPH_BLACKHAT, cekirdek)
+    ince = cv2.morphologyEx(L, cv2.MORPH_BLACKHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
     z = _robust_z(koyu, ic, 0.4)
     z[~ic] = 0
     sonuc = []
@@ -135,6 +162,8 @@ def parlaklik_cizikleri(img_bgr, mobilya, hassasiyet):
             continue
         oran, uzun, eksen, _ = _sekil(bolge)
         if oran < CIZIK_MIN_ORAN or uzun < CIZIK_MIN_UZUNLUK or eksen < MIN_EKSEN_ACISI:
+            continue
+        if ince[bolge].mean() < CIZIK_MIN_INCELIK * koyu[bolge].mean():
             continue
         kucuk = cv2.resize(bolge.astype(np.uint8) * 255, (xk, yk), interpolation=cv2.INTER_AREA) > 0
         if kucuk.sum() == 0:
@@ -160,6 +189,23 @@ def golge_gocukleri(L, ic, mobilya_alani, hassasiyet):
             continue
         sonuc.append((bolge, float(z[bolge].max() / esik)))
     return _birlestir(sonuc, L.shape), z / esik
+
+
+def _tekrar_edenler(kusurlar, hiza=10):
+    gocukler = [k for k in kusurlar if k.tur == "dent"]
+    atilacak = set()
+    for k in gocukler:
+        x, y = k.kutu[0] + k.kutu[2] / 2, k.kutu[1] + k.kutu[3] / 2
+        benzer = 0
+        for d in gocukler:
+            if d is k or not 0.5 < d.alan / k.alan < 2:
+                continue
+            x2, y2 = d.kutu[0] + d.kutu[2] / 2, d.kutu[1] + d.kutu[3] / 2
+            if abs(x - x2) < hiza or abs(y - y2) < hiza:
+                benzer += 1
+        if benzer >= 2:
+            atilacak.add(id(k))
+    return atilacak
 
 
 def _birlestir(parcalar, sekil, mesafe=25):
@@ -193,6 +239,7 @@ def kusurlari_bul(img_bgr, hassasiyet: float = 1.0) -> Sonuc:
     incelenecek = ic & ~kulp
 
     kusurlar = []
+    bolgeler = []
     kusur_maskesi = np.zeros(L.shape, bool)
 
     def ekle(bolge, tur, siddet):
@@ -201,6 +248,7 @@ def kusurlari_bul(img_bgr, hassasiyet: float = 1.0) -> Sonuc:
         x, y, w, h = cv2.boundingRect(bolge.astype(np.uint8))
         kusurlar.append(Kusur(tur, (x, y, w, h), alan, alan / mobilya_alani,
                               uzunluk, alan / uzunluk, siddet))
+        bolgeler.append(bolge)
         kusur_maskesi[bolge] = True
 
     def cakisiyor(bolge, maske, oran=0.3):
@@ -212,10 +260,30 @@ def kusurlari_bul(img_bgr, hassasiyet: float = 1.0) -> Sonuc:
     renkli = ((genis > RENK_ESIGI / hassasiyet) & incelenecek).astype(np.uint8)
     renkli = cv2.morphologyEx(renkli, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
     n, etiket, istat, _ = cv2.connectedComponentsWithStats(renkli)
+    kenar = mobilya & ~cv2.erode(mobilya.astype(np.uint8), np.ones((15, 15), np.uint8)).astype(bool)
+    halka = (cv2.dilate(mobilya.astype(np.uint8), np.ones((41, 41), np.uint8)) > 0) & ~(
+        cv2.dilate(mobilya.astype(np.uint8), np.ones((11, 11), np.uint8)) > 0)
+    satirlar = np.nonzero(mobilya.any(axis=1))[0]
+    alt_sinir = satirlar[-1] - 0.15 * (satirlar[-1] - satirlar[0])
     for i in range(1, n):
         if istat[i, 4] >= MIN_RENK_ALANI * mobilya_alani:
             bolge = etiket == i
+            if _arka_plan_sizintisi(bolge, kenar, halka, alt_sinir, a, b, ref_a, ref_b):
+                continue
             ekle(bolge, "color", float(genis[bolge].mean() / RENK_ESIGI))
+
+    tam = np.hypot(cv2.GaussianBlur(a, (0, 0), 6) - ref_a, cv2.GaussianBlur(b, (0, 0), 6) - ref_b)
+    renkli = ((tam > RENK_ESIGI / hassasiyet) & incelenecek & ~kusur_maskesi).astype(np.uint8)
+    renkli = cv2.morphologyEx(renkli, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
+    n, etiket, istat, _ = cv2.connectedComponentsWithStats(renkli)
+    for i in range(1, n):
+        if istat[i, 4] < MIN_RENK_ALANI * mobilya_alani:
+            continue
+        bolge = etiket == i
+        if _arka_plan_sizintisi(bolge, kenar, halka, alt_sinir, a, b, ref_a, ref_b):
+            continue
+        if _keskin_sinir(bolge, a, b, incelenecek & (tam < RENK_ESIGI / 2)):
+            ekle(bolge, "color", float(tam[bolge].mean() / RENK_ESIGI))
 
     renk_cevresi = cv2.dilate(kusur_maskesi.astype(np.uint8), np.ones((15, 15), np.uint8)) > 0
     kulp_cevresi = cv2.dilate(kulp.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
@@ -257,6 +325,14 @@ def kusurlari_bul(img_bgr, hassasiyet: float = 1.0) -> Sonuc:
         if cakisiyor(bolge, kulp) or cakisiyor(bolge, renk_cevresi) or cakisiyor(bolge, kusur_maskesi, 0.1):
             continue
         ekle(bolge, "dent", siddet)
+
+    atilacak = _tekrar_edenler(kusurlar)
+    if atilacak:
+        kalan = [(k, b) for k, b in zip(kusurlar, bolgeler) if id(k) not in atilacak]
+        kusurlar = [k for k, _ in kalan]
+        kusur_maskesi = np.zeros(L.shape, bool)
+        for _, b in kalan:
+            kusur_maskesi |= b
 
     kusurlar.sort(key=lambda k: (TUR_SIRASI.index(k.tur), -k.alan))
     harita = np.maximum.reduce([yerel / esik, genis * incelenecek / RENK_ESIGI,
